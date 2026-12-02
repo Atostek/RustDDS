@@ -1832,49 +1832,83 @@ impl Discovery {
   }
 
   fn add_local_writer(&self, guid: GUID) {
-    // Get writer data from db
-    let db = discovery_db_read(&self.discovery_db);
-    let writer_data = match db.get_local_topic_writer(guid) {
-      Some(d) => d,
-      None => {
-        warn!("Did not find a local writer {guid:?}");
-        return;
-      }
+    // Copy the writer and the readers on its topic out of the DB, and release
+    // the DB before publishing and notifying (see add_local_reader).
+    let (writer_data, existing_readers) = {
+      let db = discovery_db_read(&self.discovery_db);
+      let writer_data = match db.get_local_topic_writer(guid) {
+        Some(d) => d.clone(),
+        None => {
+          warn!("Did not find a local writer {guid:?}");
+          return;
+        }
+      };
+      let existing_readers: Vec<DiscoveredReaderData> = db
+        .readers_on_topic(writer_data.publication_topic_data.topic_name())
+        .into_iter()
+        .cloned()
+        .collect();
+      (writer_data, existing_readers)
     };
 
     // Publish it to SEDP (if needed)
-    self.sedp_publish_single_user_writer(writer_data);
+    self.sedp_publish_single_user_writer(&writer_data);
 
     // Send the ReaderUpdated notification on any existing readers on the writer's
     // topic This will result in matching the endpoints if possible
-    let existing_readers = db.readers_on_topic(writer_data.publication_topic_data.topic_name());
+    #[cfg(test)]
+    crate::test::hooks::before_announcing(
+      crate::test::hooks::Announcing::Writer,
+      writer_data.publication_topic_data.topic_name(),
+    );
     for reader in existing_readers {
       self.send_discovery_notification(DiscoveryNotificationType::ReaderUpdated {
-        discovered_reader_data: reader.clone(),
+        discovered_reader_data: reader,
       });
     }
   }
 
   fn add_local_reader(&self, guid: GUID) {
-    // Get reader data from db
-    let db = discovery_db_read(&self.discovery_db);
-    let reader_data = match db.get_local_topic_reader(guid) {
-      Some(d) => d,
-      None => {
-        warn!("Did not find a local reader {guid:?}");
-        return;
-      }
+    // Copy the reader and the writers on its topic out of the DB, and release
+    // the DB before publishing and notifying. A notification send waits while
+    // the channel to the event loop is full, and a reliable SEDP write while
+    // its send window is. The event loop takes the DB read lock for a
+    // ParticipantUpdated notification, and RwLock lets no new reader in while
+    // a writer waits. Holding the DB here, an application thread creating an
+    // endpoint (DB write lock) would hold up the event loop, and the three
+    // would wait for each other. Only this thread removes endpoints from the
+    // DB, so the copy stays valid. An endpoint added meanwhile is matched by
+    // its own add_local_reader / add_local_writer.
+    let (reader_data, existing_writers) = {
+      let db = discovery_db_read(&self.discovery_db);
+      let reader_data = match db.get_local_topic_reader(guid) {
+        Some(d) => d.clone(),
+        None => {
+          warn!("Did not find a local reader {guid:?}");
+          return;
+        }
+      };
+      let existing_writers: Vec<DiscoveredWriterData> = db
+        .writers_on_topic(reader_data.subscription_topic_data.topic_name())
+        .into_iter()
+        .cloned()
+        .collect();
+      (reader_data, existing_writers)
     };
 
     // Publish it to SEDP (if needed)
-    self.sedp_publish_single_user_reader(reader_data);
+    self.sedp_publish_single_user_reader(&reader_data);
 
     // Send the WriterUpdated notification on any existing writers on the readers's
     // topic This will result in matching the endpoints if possible
-    let existing_writers = db.writers_on_topic(reader_data.subscription_topic_data.topic_name());
+    #[cfg(test)]
+    crate::test::hooks::before_announcing(
+      crate::test::hooks::Announcing::Reader,
+      reader_data.subscription_topic_data.topic_name(),
+    );
     for writer in existing_writers {
       self.send_discovery_notification(DiscoveryNotificationType::WriterUpdated {
-        discovered_writer_data: writer.clone(),
+        discovered_writer_data: writer,
       });
     }
   }
@@ -2771,6 +2805,144 @@ mod tests {
     assert!(
       reported.disposed(disposed_reader_guid) && reported.disposed(disposed_writer_guid),
       "the disposed reader and writer were not reported lost"
+    );
+  }
+
+  // Discovery used to hold the Discovery DB read guard in add_local_reader and
+  // add_local_writer while it sent the notifications that match the new
+  // endpoint with the others on its topic. The channel to the event loop holds
+  // 32 notifications, and a send waits while it is full. The event loop
+  // handles a ParticipantUpdated notification under the DB read lock, and the
+  // standard library's RwLock lets no new reader in while a writer waits. So
+  // an application thread creating an endpoint, which waits for the DB write
+  // lock, held up the event loop as well: Discovery waited for the event loop,
+  // the event loop for the application thread, and that thread for Discovery.
+  //
+  // These tests stop Discovery right where it sends those notifications, and
+  // check that the DB write lock can be taken there.
+  fn announcing_does_not_hold_the_discovery_db(
+    kind: crate::test::hooks::Announcing,
+    domain_id: u16,
+  ) {
+    use serde::{Deserialize, Serialize};
+
+    use crate::{
+      dds::{
+        qos::policy,
+        statusevents::{DataReaderStatus, DataWriterStatus},
+      },
+      test::hooks::{AnnouncementPause, Announcing},
+      StatusEvented, TopicKind,
+    };
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    struct Item {
+      value: i32,
+    }
+
+    // The pause is per endpoint kind and topic name: unique to this test.
+    let topic_name = format!("discovery_db_while_announcing_a_{kind:?}");
+    let qos = QosPolicyBuilder::new()
+      .reliability(policy::Reliability::BestEffort)
+      .durability(policy::Durability::Volatile)
+      .history(policy::History::KeepLast { depth: 1 })
+      .build();
+    let participant = DomainParticipant::new(domain_id).expect("participant creation");
+    let topic = participant
+      .create_topic(
+        topic_name.clone(),
+        "Item".to_string(),
+        &qos,
+        TopicKind::NoKey,
+      )
+      .unwrap();
+    let publisher = participant.create_publisher(&qos).unwrap();
+    let subscriber = participant.create_subscriber(&qos).unwrap();
+
+    // An endpoint of the other kind, so that the new one has a match to
+    // announce. Then the new endpoint, which Discovery stops at. `matched`
+    // tells, from the new endpoint's status events, whether it got matched.
+    let pause;
+    type Matched = Box<dyn FnMut() -> bool>;
+    let (_other, mut matched): (Box<dyn std::any::Any>, Matched) = match kind {
+      Announcing::Reader => {
+        let writer = publisher
+          .create_datawriter_no_key_cdr::<Item>(&topic, None)
+          .unwrap();
+        pause = AnnouncementPause::new(kind, &topic_name);
+        let reader = subscriber
+          .create_datareader_no_key_cdr::<Item>(&topic, None)
+          .unwrap();
+        let matched = move || {
+          std::iter::from_fn(|| reader.try_recv_status())
+            .any(|s| matches!(s, DataReaderStatus::SubscriptionMatched { .. }))
+        };
+        (Box::new(writer), Box::new(matched))
+      }
+      Announcing::Writer => {
+        let reader = subscriber
+          .create_datareader_no_key_cdr::<Item>(&topic, None)
+          .unwrap();
+        pause = AnnouncementPause::new(kind, &topic_name);
+        let writer = publisher
+          .create_datawriter_no_key_cdr::<Item>(&topic, None)
+          .unwrap();
+        let matched = move || {
+          std::iter::from_fn(|| writer.try_recv_status())
+            .any(|s| matches!(s, DataWriterStatus::PublicationMatched { .. }))
+        };
+        (Box::new(reader), Box::new(matched))
+      }
+    };
+    assert!(
+      pause.wait_until_paused(StdDuration::from_secs(10)),
+      "setup: Discovery did not get to announcing the new {kind:?}"
+    );
+
+    // An application thread creating an endpoint now must get the DB write
+    // lock. `try_write` takes it the way endpoint creation does, without
+    // queuing as a writer itself.
+    let discovery_db = participant.discovery_db();
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
+    let writable = loop {
+      if discovery_db.try_write().is_ok() {
+        break true;
+      }
+      if std::time::Instant::now() > deadline {
+        break false;
+      }
+      std::thread::sleep(StdDuration::from_millis(10));
+    };
+    pause.release();
+    assert!(
+      writable,
+      "Discovery held the Discovery DB while it announced a new {kind:?}"
+    );
+
+    // The notifications still get through.
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(5);
+    while !matched() {
+      assert!(
+        std::time::Instant::now() < deadline,
+        "the new {kind:?} was not matched"
+      );
+      std::thread::sleep(StdDuration::from_millis(20));
+    }
+  }
+
+  #[test]
+  fn announcing_a_new_local_reader_does_not_hold_the_discovery_db() {
+    announcing_does_not_hold_the_discovery_db(
+      crate::test::hooks::Announcing::Reader,
+      test_domain_id(46),
+    );
+  }
+
+  #[test]
+  fn announcing_a_new_local_writer_does_not_hold_the_discovery_db() {
+    announcing_does_not_hold_the_discovery_db(
+      crate::test::hooks::Announcing::Writer,
+      test_domain_id(50),
     );
   }
 }

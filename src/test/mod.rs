@@ -1,3 +1,4 @@
+pub(crate) mod hooks;
 pub(crate) mod random_data;
 pub(crate) mod shape_type;
 pub(crate) mod test_data;
