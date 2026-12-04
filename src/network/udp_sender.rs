@@ -95,9 +95,7 @@ impl UDPSender {
         error!("Cannot set multicast loop on: {e:?}");
       });
 
-    let mut multicast_sockets = Vec::with_capacity(1);
-    for multicast_if_ipaddr in get_local_multicast_ip_addrs_filtered(only_networks)? {
-      // beef: specify output interface
+    let create_multicast_socket = |multicast_if_ipaddr| {
       trace!("UDPSender: Multicast sender on interface {multicast_if_ipaddr:?}");
 
       let mc_socket = match multicast_if_ipaddr {
@@ -153,8 +151,13 @@ impl UDPSender {
         }
       };
 
-      multicast_sockets.push((InterfaceSelector::Ip(multicast_if_ipaddr), mc_socket));
-    } // end for
+      Ok(mc_socket)
+    };
+    let multicast_sockets = Self::collect_multicast_sockets(
+      get_local_multicast_ip_addrs_filtered(only_networks)?,
+      only_networks.is_some(),
+      create_multicast_socket,
+    )?;
 
     let sender = Self {
       unicast_socket,
@@ -163,6 +166,32 @@ impl UDPSender {
     };
     info!("UDPSender::new() --> {sender:?}");
     Ok(sender)
+  }
+
+  fn collect_multicast_sockets(
+    candidates: Vec<IpAddr>,
+    explicit_networks: bool,
+    mut create_socket: impl FnMut(IpAddr) -> io::Result<UdpSocket>,
+  ) -> io::Result<Vec<(InterfaceSelector, UdpSocket)>> {
+    let mut sockets = Vec::with_capacity(1);
+    let mut first_error = None;
+    for addr in candidates {
+      match create_socket(addr) {
+        Ok(socket) => sockets.push((InterfaceSelector::Ip(addr), socket)),
+        Err(error) if explicit_networks => return Err(error),
+        Err(error) => {
+          warn!("Could not initialize multicast sender on interface {addr}: {error}");
+          first_error.get_or_insert(error);
+        }
+      }
+    }
+
+    // A participant with no eligible interfaces can still start. If there were
+    // candidates but none worked, preserve the original initialization error.
+    if let (true, Some(error)) = (sockets.is_empty(), first_error) {
+      return Err(error);
+    }
+    Ok(sockets)
   }
 
   #[cfg(test)]
@@ -540,6 +569,62 @@ impl UDPSender {
 mod tests {
   use super::*;
   use crate::network::udp_listener::*;
+
+  #[test]
+  fn multicast_sender_skips_failed_automatically_selected_interface() {
+    let unavailable = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+    let available = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let sockets =
+      UDPSender::collect_multicast_sockets(vec![unavailable, available], false, |addr| {
+        if addr == unavailable {
+          Err(io::ErrorKind::AddrNotAvailable.into())
+        } else {
+          UdpSocket::bind((addr, 0))
+        }
+      })
+      .unwrap();
+
+    assert_eq!(sockets.len(), 1);
+    assert_eq!(sockets[0].0, InterfaceSelector::Ip(available));
+  }
+
+  #[test]
+  fn multicast_sender_returns_error_for_explicit_interface() {
+    let addr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+    let error = UDPSender::collect_multicast_sockets(vec![addr], true, |_| {
+      Err(io::ErrorKind::AddrNotAvailable.into())
+    })
+    .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+  }
+
+  #[test]
+  fn multicast_sender_preserves_first_error_if_all_candidates_fail() {
+    let first = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+    let second = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2));
+    let error = UDPSender::collect_multicast_sockets(vec![first, second], false, |addr| {
+      let kind = if addr == first {
+        io::ErrorKind::AddrNotAvailable
+      } else {
+        io::ErrorKind::PermissionDenied
+      };
+      Err(kind.into())
+    })
+    .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+  }
+
+  #[test]
+  fn multicast_sender_allows_no_eligible_interfaces() {
+    let sockets = UDPSender::collect_multicast_sockets(Vec::new(), false, |_| {
+      unreachable!("no interfaces to configure")
+    })
+    .unwrap();
+
+    assert!(sockets.is_empty());
+  }
 
   #[test]
   fn udps_single_send() {
