@@ -28,8 +28,11 @@ use crate::{
     parameter::Parameter,
     parameter_list::{ParameterList, ParameterListable},
   },
-  network::{constant::user_traffic_unicast_port, util::get_local_unicast_locators_filtered},
-  rtps::{rtps_reader_proxy::RtpsReaderProxy, rtps_writer_proxy::RtpsWriterProxy},
+  rtps::{
+    constant::{DISCOVERY_LISTENER_TOKEN, USER_TRAFFIC_LISTENER_TOKEN},
+    rtps_reader_proxy::RtpsReaderProxy,
+    rtps_writer_proxy::RtpsWriterProxy,
+  },
   serialization::{
     pl_cdr_adapters::{
       PlCdrDeserialize, PlCdrDeserializeError, PlCdrSerialize, PlCdrSerializeError,
@@ -792,9 +795,19 @@ impl DiscoveredWriterData {
     dp: &DomainParticipant,
     security_info: Option<EndpointSecurityInfo>,
   ) -> Self {
-    let unicast_port = user_traffic_unicast_port(dp.domain_id(), dp.participant_id());
-    let only_nets = dp.only_networks();
-    let unicast_addresses = get_local_unicast_locators_filtered(unicast_port, only_nets.as_deref());
+    // ACKNACKs must reach the listener that is actually bound. The user
+    // listener may have fallen back to an ephemeral port if its preferred
+    // RTPS port was occupied. Built-in writers use the discovery listener.
+    let listener_token = if writer.guid().entity_id.kind().is_built_in() {
+      DISCOVERY_LISTENER_TOKEN
+    } else {
+      USER_TRAFFIC_LISTENER_TOKEN
+    };
+    let unicast_addresses = dp
+      .self_locators()
+      .get(&listener_token)
+      .cloned()
+      .unwrap_or_default();
     // TODO: Why empty vector below? No multicast?
     let writer_proxy = WriterProxy::new(writer.guid(), vec![], unicast_addresses);
     let publication_topic_data = PublicationBuiltinTopicData::new_with_qos(

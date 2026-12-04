@@ -858,6 +858,131 @@ mod tests {
     },
   };
 
+  fn assert_user_writer_uses_listener_locators(participant: &DomainParticipant) {
+    use crate::rtps::constant::USER_TRAFFIC_LISTENER_TOKEN;
+
+    let expected = participant.self_locators()[&USER_TRAFFIC_LISTENER_TOKEN].clone();
+    assert!(
+      !expected.is_empty(),
+      "loopback user listener must have a locator"
+    );
+    let qos = QosPolicies::qos_none();
+    let topic = participant
+      .create_topic(
+        "bound_writer_locators".into(),
+        "RandomData".into(),
+        &qos,
+        TopicKind::WithKey,
+      )
+      .unwrap();
+    let publisher = participant.create_publisher(&qos).unwrap();
+    let writer = publisher
+      .create_datawriter::<RandomData, CDRSerializerAdapter<RandomData, LittleEndian>>(&topic, None)
+      .unwrap();
+    let db = participant.discovery_db();
+    let db = discovery_db_read(&db);
+    let record = db.get_local_topic_writer(writer.guid()).unwrap();
+    assert_eq!(
+      record.writer_proxy.unicast_locator_list, expected,
+      "writer discovery must use the bound user listener, not recompute its preferred port"
+    );
+  }
+
+  #[test]
+  fn local_writer_announces_bound_user_locators() {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use crate::{
+      dds::participant::DomainParticipantBuilder, network::constant::user_traffic_unicast_port,
+    };
+
+    let participant = DomainParticipantBuilder::new(test_domain_id(48))
+      .with_only_networks([Ipv4Addr::LOCALHOST])
+      .build()
+      .unwrap();
+    let preferred =
+      user_traffic_unicast_port(participant.domain_id(), participant.participant_id());
+    let locators = participant.self_locators();
+    let bound = &locators[&crate::rtps::constant::USER_TRAFFIC_LISTENER_TOKEN];
+    assert!(bound
+      .iter()
+      .all(|l| SocketAddr::from(*l).port() == preferred));
+    assert_user_writer_uses_listener_locators(&participant);
+  }
+
+  #[test]
+  fn local_writer_announces_fallback_user_locators() {
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+
+    use crate::{
+      dds::participant::DomainParticipantBuilder, network::constant::user_traffic_unicast_port,
+    };
+
+    // Keep participant 0's preferred user port occupied without enabling port
+    // reuse. Skip domains whose discovery port is already in use, so the test
+    // cannot accidentally exercise participant 1's unoccupied user port.
+    let (participant, occupied) = (40..47)
+      .find_map(|offset| {
+        let domain = test_domain_id(offset);
+        let occupied =
+          UdpSocket::bind((Ipv4Addr::UNSPECIFIED, user_traffic_unicast_port(domain, 0))).ok()?;
+        let participant = DomainParticipantBuilder::new(domain)
+          .with_only_networks([Ipv4Addr::LOCALHOST])
+          .build()
+          .expect("create loopback participant");
+        (participant.participant_id() == 0).then_some((participant, occupied))
+      })
+      .expect("no free test domain for participant 0");
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let locators = participant.self_locators();
+    let bound = &locators[&crate::rtps::constant::USER_TRAFFIC_LISTENER_TOKEN];
+    assert!(!bound.is_empty());
+    assert!(
+      bound.iter().all(|l| {
+        let address = SocketAddr::from(*l);
+        address.ip() == Ipv4Addr::LOCALHOST && address.port() != occupied_port
+      }),
+      "user listener must have fallen back to a different bound port"
+    );
+    assert_user_writer_uses_listener_locators(&participant);
+  }
+
+  #[test]
+  fn builtin_writer_announces_bound_discovery_locators() {
+    use std::net::Ipv4Addr;
+
+    use crate::{
+      dds::participant::DomainParticipantBuilder, rtps::constant::DISCOVERY_LISTENER_TOKEN,
+    };
+
+    let participant = DomainParticipantBuilder::new(test_domain_id(49))
+      .with_only_networks([Ipv4Addr::LOCALHOST])
+      .build()
+      .unwrap();
+    let expected = participant.self_locators()[&DISCOVERY_LISTENER_TOKEN].clone();
+    assert!(
+      !expected.is_empty(),
+      "loopback discovery listener must have a locator"
+    );
+    let db = participant.discovery_db();
+    let db = discovery_db_read(&db);
+    let mut checked = 0;
+    for writer in db.get_all_local_topic_writers().filter(|w| {
+      w.writer_proxy
+        .remote_writer_guid
+        .entity_id
+        .kind()
+        .is_built_in()
+    }) {
+      checked += 1;
+      assert_eq!(
+        writer.writer_proxy.unicast_locator_list, expected,
+        "built-in writers must advertise the discovery listener, not the user listener"
+      );
+    }
+    assert!(checked > 0, "participant must have built-in writers");
+  }
+
   #[test]
   fn discdb_participant_operations() {
     let (discovery_db_event_sender, _discovery_db_event_receiver) =
