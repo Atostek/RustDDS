@@ -245,8 +245,9 @@ fn get_local_unicast_locators_inner(
 /// Enumerates local interfaces that we may use for multicasting.
 ///
 /// The result of this function is used to set up senders and listeners.
-/// When `only_networks` is `Some`, only interfaces with a matching IP are
-/// included.
+/// Automatic selection uses running interfaces and multicast-capable loopback.
+/// An explicit `only_networks` selection uses matching addresses regardless
+/// of their running status.
 pub fn get_local_multicast_ip_addrs_filtered(
   only_networks: Option<&[IpAddr]>,
 ) -> io::Result<Vec<IpAddr>> {
@@ -264,7 +265,10 @@ fn get_local_multicast_ip_addrs_inner(
   ifaces
     .iter()
     .filter(|ifa| ifa.is_multicast)
-    .filter(|ifa| only_networks.is_none_or(|nets| nets.contains(&ifa.ip)))
+    .filter(|ifa| match only_networks {
+      Some(nets) => nets.contains(&ifa.ip),
+      None => ifa.is_running || ifa.is_loopback,
+    })
     .map(|ifa| ifa.ip)
     .filter(IpAddr::is_ipv4)
     .collect()
@@ -417,6 +421,33 @@ mod tests {
     let ips = get_local_multicast_ip_addrs_inner(&ifaces, Some(&only_networks));
 
     assert_eq!(ips, vec![v4(10, 0, 0, 10)]);
+  }
+
+  #[test]
+  fn multicast_selection_skips_non_running_interfaces_only_in_automatic_mode() {
+    let running = v4(192, 0, 2, 1);
+    let stopped = v4(192, 0, 2, 2);
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let ifaces = [
+      iface(running, 1, false, true),
+      IfAddr {
+        is_running: false,
+        ..iface(stopped, 2, false, true)
+      },
+      IfAddr {
+        is_running: false,
+        ..iface(loopback, 3, true, true)
+      },
+    ];
+
+    assert_eq!(
+      get_local_multicast_ip_addrs_inner(&ifaces, None),
+      vec![running, loopback]
+    );
+    assert_eq!(
+      get_local_multicast_ip_addrs_inner(&ifaces, Some(&[stopped])),
+      vec![stopped]
+    );
   }
 
   #[test]
