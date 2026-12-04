@@ -537,10 +537,6 @@ impl DomainParticipant {
     self.dpi.lock().unwrap().participant_id()
   }
 
-  pub(crate) fn only_networks(&self) -> Option<Arc<[IpAddr]>> {
-    self.dpi.lock().ok().and_then(|g| g.only_networks())
-  }
-
   /// Gets all DiscoveredTopics from DDS network
   ///
   /// # Examples
@@ -1081,10 +1077,6 @@ impl DomainParticipantDisc {
     self.dpi.dds_cache()
   }
 
-  pub(crate) fn only_networks(&self) -> Option<Arc<[IpAddr]>> {
-    self.dpi.only_networks()
-  }
-
   #[cfg(feature = "security")] // just to avoid warning
   pub(crate) fn qos(&self) -> QosPolicies {
     self.dpi.qos()
@@ -1192,8 +1184,6 @@ pub(crate) struct DomainParticipantInner {
   self_locators: HashMap<mio1::Token, Vec<Locator>>,
 
   security_plugins_handle: Option<SecurityPluginsHandle>,
-
-  only_networks: Option<Arc<[IpAddr]>>,
 }
 
 impl Drop for DomainParticipantInner {
@@ -1463,16 +1453,11 @@ impl DomainParticipantInner {
       status_receiver,
       self_locators,
       security_plugins_handle,
-      only_networks,
     })
   }
 
   pub fn dds_cache(&self) -> Arc<RwLock<DDSCache>> {
     self.dds_cache.clone()
-  }
-
-  pub(crate) fn only_networks(&self) -> Option<Arc<[IpAddr]>> {
-    self.only_networks.clone()
   }
 
   #[cfg(feature = "security")] // just to avoid warning
