@@ -417,6 +417,7 @@ impl RtpsReaderProxy {
     &mut self,
     ack_submessage: &AckSubmessage,
     last_available: SequenceNumber,
+    is_newest: bool, // sent after every ACKNACK we have had from this reader
   ) {
     match ack_submessage {
       AckSubmessage::AckNack(acknack) => {
@@ -449,6 +450,28 @@ impl RtpsReaderProxy {
             self.remote_reader_guid
           );
           return;
+        }
+
+        // A Reader that requests samples it has already acknowledged no longer has
+        // them: the remote participant lost us (e.g. our lease ran out while this
+        // host was suspended), and then discovered and matched us again. If we did
+        // not lose the remote meanwhile, we still have the old ReaderProxy. Start
+        // over from what the reader has now, or it never gets those samples again.
+        //
+        // Preemptive ACKNACKs request nothing, and reordered ones are not the
+        // newest. Those are still ignored below.
+        let lost_acked_changes = is_newest
+          && acknack
+            .reader_sn_state
+            .iter()
+            .any(|sn| sn < self.all_acked_before && sn <= last_available);
+        if lost_acked_changes {
+          info!(
+            "Reader {:x?} requests again from {:?}, although it had acknowledged all before {:?}. \
+             Resending.",
+            self.remote_reader_guid, new_all_acked_before, self.all_acked_before
+          );
+          self.all_acked_before = new_all_acked_before;
         }
 
         // RTPS ack state is monotonic for a matched reader. Other implementations
@@ -729,7 +752,11 @@ mod acknack_tests {
       count: 1,
     };
 
-    rp.handle_ack_nack(&AckSubmessage::AckNack(ack), SequenceNumber::from(100));
+    rp.handle_ack_nack(
+      &AckSubmessage::AckNack(ack),
+      SequenceNumber::from(100),
+      true,
+    );
 
     assert_eq!(rp.all_acked_before, SequenceNumber::from(10));
   }
@@ -746,7 +773,11 @@ mod acknack_tests {
       count: 1,
     };
 
-    rp.handle_ack_nack(&AckSubmessage::AckNack(ack), SequenceNumber::from(100));
+    rp.handle_ack_nack(
+      &AckSubmessage::AckNack(ack),
+      SequenceNumber::from(100),
+      true,
+    );
 
     assert_eq!(rp.all_acked_before, SequenceNumber::from(50));
   }
@@ -764,7 +795,7 @@ mod acknack_tests {
       count: 0,
     };
 
-    rp.handle_ack_nack(&AckSubmessage::AckNack(ack), SequenceNumber::from(3));
+    rp.handle_ack_nack(&AckSubmessage::AckNack(ack), SequenceNumber::from(3), true);
 
     assert_eq!(rp.all_acked_before, SequenceNumber::from(4));
   }

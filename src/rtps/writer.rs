@@ -1221,12 +1221,18 @@ impl Writer {
             );
             return;
           }
-          reader_proxy.last_acknack_count = Some(an.count);
+          // The count wraps around, so compare by difference.
+          let is_newest = reader_proxy
+            .last_acknack_count
+            .is_none_or(|last| an.count.wrapping_sub(last) > 0);
+          if is_newest {
+            reader_proxy.last_acknack_count = Some(an.count);
+          }
 
           // Mark requested SNs as "unsent changes"
 
           //TODO: We should drop SNs in "pending gap" from unsent changes
-          reader_proxy.handle_ack_nack(ack_submessage, last_seq);
+          reader_proxy.handle_ack_nack(ack_submessage, last_seq, is_newest);
 
           // Sanity Check: if the reader asked for something we did not even advertise
           // yet. TODO: This
@@ -2765,10 +2771,12 @@ mod tests {
   mod repair {
     use std::{
       cell::RefCell,
-      net::SocketAddr,
+      net::{SocketAddr, UdpSocket},
       rc::Rc,
       time::{Duration as StdDuration, Instant},
     };
+
+    use bytes::Bytes;
 
     use super::super::*;
     use crate::{
@@ -2780,11 +2788,15 @@ mod tests {
       },
       discovery::discovery::Discovery,
       messages::submessages::{
-        elements::serialized_payload::SerializedPayload, submessages::AckNack,
+        elements::serialized_payload::SerializedPayload,
+        submessages::{AckNack, WriterSubmessage},
       },
       polling::new_shared_timer,
-      rtps::writer_send_buffer::Admission,
-      structure::{guid::EntityKind, sequence_number::SequenceNumberSet},
+      rtps::{writer_send_buffer::Admission, SubmessageBody},
+      structure::{
+        guid::EntityKind,
+        sequence_number::{SequenceNumberRange, SequenceNumberSet},
+      },
       RepresentationIdentifier,
     };
 
@@ -2911,12 +2923,20 @@ mod tests {
 
       // The reader has received nothing and requests `requested`.
       fn ack_nack(&mut self, requested: impl IntoIterator<Item = i64>, count: i32) {
+        self.ack_nack_from(1, requested, count);
+      }
+
+      // The reader has received everything before `base` and requests `requested`.
+      fn ack_nack_from(&mut self, base: i64, requested: impl IntoIterator<Item = i64>, count: i32) {
         let requested: BTreeSet<SequenceNumber> =
           requested.into_iter().map(SequenceNumber::new).collect();
         let ack_nack = AckNack {
           reader_id: self.reader_guid.entity_id,
           writer_id: self.writer.my_guid.entity_id,
-          reader_sn_state: SequenceNumberSet::from_base_and_set(SequenceNumber::new(1), &requested),
+          reader_sn_state: SequenceNumberSet::from_base_and_set(
+            SequenceNumber::new(base),
+            &requested,
+          ),
           count,
         };
         self
@@ -3115,6 +3135,132 @@ mod tests {
       f.ack_nack(1..=5, 2);
       assert_eq!(f.unsent(), 5);
       assert_eq!(f.repair_round(), 5);
+    }
+
+    // The remote participant lost us and matched us again, but we never lost it:
+    // its SEDP reader starts from nothing, while our ReaderProxy says that it has
+    // everything.
+    #[test]
+    fn reader_that_lost_acknowledged_samples_gets_them_again() {
+      let mut f = Fixture::sedp(8, 100);
+      f.ack_nack_from(9, [], 1);
+      assert_eq!(f.reader_proxy().all_acked_before, SequenceNumber::new(9));
+      assert_eq!(f.unsent(), 0);
+
+      f.ack_nack(1..=8, 2);
+      assert_eq!(f.reader_proxy().all_acked_before, SequenceNumber::new(1));
+      assert_eq!(f.unsent(), 8);
+      assert!(f.next_repair_event(StdDuration::from_secs(1)).is_some());
+
+      // Once it has them, its acknowledgement counts as before.
+      f.ack_nack_from(9, [], 3);
+      assert_eq!(f.reader_proxy().all_acked_before, SequenceNumber::new(9));
+      assert_eq!(f.unsent(), 0);
+    }
+
+    #[test]
+    fn preemptive_and_reordered_acknacks_do_not_undo_acknowledgements() {
+      let mut f = Fixture::sedp(8, 100);
+      f.ack_nack_from(9, [], 5);
+
+      // Preemptive: base 1, but nothing requested.
+      f.ack_nack([], 6);
+      assert_eq!(f.reader_proxy().all_acked_before, SequenceNumber::new(9));
+
+      // Reordered: sent before the ACKNACK that acknowledged everything.
+      f.ack_nack(1..=8, 4);
+      assert_eq!(f.reader_proxy().all_acked_before, SequenceNumber::new(9));
+      assert_eq!(f.unsent(), 0);
+    }
+
+    // Samples that a reader has acknowledged and requests again may be gone from the
+    // history. It gets one GAP for those and the DATA that is left, in one repair
+    // round, and nothing more until it asks again.
+    #[test]
+    fn requested_acknowledged_samples_that_are_gone_get_a_gap() {
+      for first_available in [6, 9] {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+          .set_read_timeout(Some(StdDuration::from_millis(200)))
+          .unwrap();
+        let mut f = Fixture::sedp(8, 100);
+        f.writer.nack_response_delay = StdDuration::ZERO;
+        // Set directly, because matching keeps loopback locators apart.
+        let reader_proxy = f.writer.readers.get_mut(&f.reader_guid).unwrap();
+        reader_proxy.unicast_locator_list = vec![Locator::from(socket.local_addr().unwrap())];
+
+        f.ack_nack_from(9, [], 1);
+        let first_available = SequenceNumber::new(first_available);
+        f.writer.send_buffer.remove_changes_before(first_available);
+
+        for count in 2..4 {
+          f.ack_nack(1..=8, count);
+          assert_eq!(f.repair_round(), 8);
+          assert_eq!(f.unsent(), 0);
+          assert!(!f.reader_proxy().repair_mode);
+          assert!(f.next_repair_event(StdDuration::from_millis(50)).is_none());
+
+          let (gaps, data) = received_gaps_and_data(&socket);
+          assert_eq!(gaps, [(SequenceNumber::new(1), first_available)]);
+          let available: Vec<SequenceNumber> =
+            SequenceNumberRange::new(first_available, SequenceNumber::new(8)).collect();
+          assert_eq!(data, available);
+        }
+
+        // The reader takes the GAP and the DATA, and is up to date.
+        f.ack_nack_from(9, [], 4);
+        assert_eq!(f.reader_proxy().all_acked_before, SequenceNumber::new(9));
+        assert!(!f.reader_proxy().repair_mode);
+      }
+    }
+
+    // The GAPs, as (start, end exclusive), and the DATA in what arrives at `socket`
+    // until its read timeout.
+    fn received_gaps_and_data(
+      socket: &UdpSocket,
+    ) -> (Vec<(SequenceNumber, SequenceNumber)>, Vec<SequenceNumber>) {
+      let (mut gaps, mut data) = (Vec::new(), Vec::new());
+      let mut buf = [0; 65536];
+      while let Ok(len) = socket.recv(&mut buf) {
+        let message = Message::read_from_buffer(&Bytes::copy_from_slice(&buf[..len])).unwrap();
+        for submessage in message.submessages {
+          match submessage.body {
+            SubmessageBody::Writer(WriterSubmessage::Gap(gap, _)) => {
+              assert!(gap.gap_list.iter().next().is_none());
+              gaps.push((gap.gap_start, gap.gap_list.base()));
+            }
+            SubmessageBody::Writer(WriterSubmessage::Data(d, _)) => data.push(d.writer_sn),
+            _ => (),
+          }
+        }
+      }
+      (gaps, data)
+    }
+
+    // A reader that keeps requesting samples it has acknowledged is paced like one
+    // that never acknowledged them: however many ACKNACKs it sends, one repair
+    // round of limited size is pending at a time.
+    #[test]
+    fn repeated_requests_for_acknowledged_samples_do_not_add_repair_rounds() {
+      let mut f = Fixture::user(20, 1000, None);
+      f.writer.nack_response_delay = StdDuration::from_millis(20);
+      f.ack_nack_from(21, [], 1);
+
+      let mut count = 1;
+      // The first round answers after nack_response_delay, the next ones follow at
+      // the repair interval, because the requests keep repair mode on.
+      for _ in 0..4 {
+        for _ in 0..50 {
+          count += 1;
+          f.ack_nack(1..=20, count);
+        }
+        assert_eq!(f.unsent(), 20);
+        let events = f.reader_events(StdDuration::from_millis(100));
+        assert_eq!(events.len(), 1, "{events:?}");
+        f.writer.handle_timed_event(events[0]);
+        // As in repair_round_is_byte_limited_and_continues
+        assert_eq!(f.unsent(), 12);
+      }
     }
 
     // While the reader's send socket has queued control datagrams, a round
