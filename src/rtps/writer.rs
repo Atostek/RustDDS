@@ -1694,12 +1694,23 @@ impl Writer {
     let first_keeper = if !self.like_stateless {
       // Regular stateful writer behavior
       // All readers have acked up to this point (SequenceNumber)
-      let acked_by_all_readers = self
-        .readers
-        .values()
-        .map(RtpsReaderProxy::acked_up_to_before)
-        .min()
-        .unwrap_or_else(SequenceNumber::zero);
+      //
+      // Only the reliable readers of a reliable Writer count, as in
+      // `refresh_acked_frontier`. BestEffort readers never acknowledge anything and
+      // nothing is repaired for them. If there are no reliable readers, nobody is
+      // waiting for a repair, so History alone decides what to keep.
+      let all_written = self.send_buffer.last_change_sequence_number().plus_1();
+      let acked_by_all_readers = if self.is_reliable() {
+        self
+          .readers
+          .values()
+          .filter(|rp| rp.qos().is_reliable())
+          .map(RtpsReaderProxy::acked_up_to_before)
+          .min()
+          .unwrap_or(all_written)
+      } else {
+        all_written
+      };
       // If all readers have acked all up to before 5, and depth is 5, we need
       // to keep samples 0..4, i.e. from acked_up_to_before - depth .
       let depth_keeper = if let Some(depth) = depth {
@@ -2911,12 +2922,20 @@ mod tests {
 
       // The reader has received nothing and requests `requested`.
       fn ack_nack(&mut self, requested: impl IntoIterator<Item = i64>, count: i32) {
+        self.ack_nack_from(1, requested, count);
+      }
+
+      // The reader has received everything before `base` and requests `requested`.
+      fn ack_nack_from(&mut self, base: i64, requested: impl IntoIterator<Item = i64>, count: i32) {
         let requested: BTreeSet<SequenceNumber> =
           requested.into_iter().map(SequenceNumber::new).collect();
         let ack_nack = AckNack {
           reader_id: self.reader_guid.entity_id,
           writer_id: self.writer.my_guid.entity_id,
-          reader_sn_state: SequenceNumberSet::from_base_and_set(SequenceNumber::new(1), &requested),
+          reader_sn_state: SequenceNumberSet::from_base_and_set(
+            SequenceNumber::new(base),
+            &requested,
+          ),
           count,
         };
         self
@@ -2970,6 +2989,15 @@ mod tests {
           }
           std::thread::sleep(StdDuration::from_millis(1));
         }
+      }
+
+      // Run cache cleaning; returns how many samples it left.
+      fn samples_after_cleaning(&mut self) -> i64 {
+        self.writer.handle_cache_cleaning();
+        let send_buffer = &self.writer.send_buffer;
+        i64::from(send_buffer.last_change_sequence_number())
+          - i64::from(send_buffer.first_change_sequence_number())
+          + 1
       }
 
       // Run one repair round; returns how many changes it sent.
@@ -3149,6 +3177,60 @@ mod tests {
       assert!(!f.writer.process_pending());
       assert_eq!(f.writer.last_sent, SequenceNumber::new(5));
       assert!(!f.writer.process_pending());
+    }
+
+    // A Writer with History KeepLast 5 that has written 100 samples, and a reader.
+    fn keep_last_5(writer: Reliability, reader: Reliability) -> Fixture {
+      let qos = |reliability| {
+        QosPolicyBuilder::new()
+          .reliability(reliability)
+          .history(History::KeepLast { depth: 5 })
+          .durability(Durability::TransientLocal)
+          .build()
+      };
+      Fixture::new(
+        EntityId::new([0, 0, 1], EntityKind::WRITER_WITH_KEY_USER_DEFINED),
+        qos(writer),
+        EntityId::new([0, 0, 2], EntityKind::READER_WITH_KEY_USER_DEFINED),
+        &qos(reader),
+        100,
+        10,
+        None,
+      )
+    }
+
+    const RELIABLE: Reliability = Reliability::Reliable {
+      max_blocking_time: Duration::ZERO,
+    };
+
+    #[test]
+    fn best_effort_reader_does_not_hold_back_cache_cleaning() {
+      let mut f = keep_last_5(RELIABLE, Reliability::BestEffort);
+      assert_eq!(f.samples_after_cleaning(), 5);
+      let mut f = keep_last_5(Reliability::BestEffort, Reliability::BestEffort);
+      assert_eq!(f.samples_after_cleaning(), 5);
+    }
+
+    #[test]
+    fn writer_without_readers_keeps_its_history_depth() {
+      let mut f = keep_last_5(RELIABLE, RELIABLE);
+      f.writer.readers.clear();
+      assert_eq!(f.samples_after_cleaning(), 5);
+      // KeepAll still keeps everything.
+      let mut f = Fixture::user(100, 10, None);
+      f.writer.readers.clear();
+      assert_eq!(f.samples_after_cleaning(), 100);
+    }
+
+    #[test]
+    fn reliable_reader_holds_back_cache_cleaning_until_it_acknowledges() {
+      let mut f = keep_last_5(RELIABLE, RELIABLE);
+      assert_eq!(f.samples_after_cleaning(), 100);
+      // Not acknowledged: 51 to 100. Acknowledged, but within the depth: 46 to 50.
+      f.ack_nack_from(51, [], 1);
+      assert_eq!(f.samples_after_cleaning(), 55);
+      f.ack_nack_from(101, [], 2);
+      assert_eq!(f.samples_after_cleaning(), 5);
     }
   }
 }
