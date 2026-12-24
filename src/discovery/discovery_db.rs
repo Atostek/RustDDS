@@ -235,7 +235,9 @@ impl DiscoveryDB {
     if active_disposal {
       self.remove_topic_reader_with_prefix(guid_prefix);
       self.remove_topic_writer_with_prefix(guid_prefix);
+      self.remove_topic_data_with_prefix(guid_prefix);
     } else {
+      // The topic data stays too, as the endpoints may return from the attic.
       // move to attic
       move_by_guid_prefix(
         guid_prefix,
@@ -272,7 +274,27 @@ impl DiscoveryDB {
 
   pub fn remove_topic_reader(&mut self, guid: GUID) {
     info!("remove_topic_reader {guid:?}");
-    self.external_topic_readers.remove(&guid);
+    if let Some(reader) = self.external_topic_readers.remove(&guid) {
+      self.remove_topic_data(reader.subscription_topic_data.topic_name(), guid);
+    }
+  }
+
+  // The endpoint `updater` is gone, and with it what it said about its topic.
+  fn remove_topic_data(&mut self, topic_name: &str, updater: GUID) {
+    if let Some(sources) = self.topics.get_mut(topic_name) {
+      sources.remove(&updater);
+      if sources.is_empty() {
+        self.topics.remove(topic_name);
+      }
+    }
+  }
+
+  // Same for everything that came from a participant.
+  fn remove_topic_data_with_prefix(&mut self, guid_prefix: GuidPrefix) {
+    self.topics.retain(|_, sources| {
+      sources.retain(|updater, _| updater.prefix != guid_prefix);
+      !sources.is_empty()
+    });
   }
 
   #[cfg(feature = "security")]
@@ -299,7 +321,9 @@ impl DiscoveryDB {
   }
 
   pub fn remove_topic_writer(&mut self, guid: GUID) {
-    self.external_topic_writers.remove(&guid);
+    if let Some(writer) = self.external_topic_writers.remove(&guid) {
+      self.remove_topic_data(&writer.publication_topic_data.topic_name, guid);
+    }
   }
 
   // Delete participant proxies, if we have not heard of them within
@@ -883,6 +907,60 @@ mod tests {
     assert!(discoverydb.participant_proxies.is_empty());
 
     // TODO: more operations tests
+  }
+
+  // The topic is in use locally, so topic_cleanup() never removes it.
+  #[test]
+  fn discdb_topic_data_goes_with_its_endpoint_or_participant() {
+    let (discovery_db_event_sender, _discovery_db_event_receiver) =
+      std::sync::mpsc::sync_channel::<()>(4);
+    let (status_sender, _status_receiver) = sync_status_channel(16).unwrap();
+    let mut db = DiscoveryDB::new(
+      GUID::new_participant_guid(),
+      discovery_db_event_sender,
+      status_sender,
+    );
+    let remote = spdp_participant_data().unwrap();
+    let reader = |prefix: GuidPrefix, n: u8| {
+      let mut data = DiscoveredReaderData::default("chatter".to_string(), "Chat".to_string());
+      data.reader_proxy.remote_reader_guid = GUID::new(
+        prefix,
+        EntityId::new([0, 0, n], EntityKind::READER_WITH_KEY_USER_DEFINED),
+      );
+      data
+    };
+    let local = reader(db.my_guid.prefix, 1);
+    let local_guid = local.reader_proxy.remote_reader_guid;
+    db.local_topic_readers.insert(local_guid, local.clone());
+    db.update_subscription(&local);
+
+    let prefix = remote.participant_guid.prefix;
+    let first = reader(prefix, 1);
+    let second = reader(prefix, 2);
+
+    // SEDP dispose of one reader
+    db.update_participant(&remote);
+    db.update_subscription(&first);
+    db.update_subscription(&second);
+    assert_eq!(db.topics["chatter"].len(), 3);
+    db.remove_topic_reader(first.reader_proxy.remote_reader_guid);
+    db.topic_cleanup();
+    assert_eq!(db.topics["chatter"].len(), 2);
+
+    // SPDP dispose of the participant
+    db.remove_participant(prefix, true);
+    db.topic_cleanup();
+    assert_eq!(
+      db.topics["chatter"].keys().collect::<Vec<_>>(),
+      vec![&local_guid]
+    );
+
+    // A participant that timed out may come back, and its endpoints with it.
+    db.update_participant(&remote);
+    db.update_subscription(&second);
+    db.remove_participant(prefix, false);
+    db.topic_cleanup();
+    assert_eq!(db.topics["chatter"].len(), 2);
   }
 
   #[test]
