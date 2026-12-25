@@ -506,7 +506,8 @@ where
     // collect result
     for (index, (ts, key)) in keys.iter().enumerate() {
       let dswm = self.datasamples.remove(ts).unwrap();
-      let imd = self.instance_map.get(key).unwrap();
+      let imd = self.instance_map.get_mut(key).unwrap();
+      imd.instance_samples.remove(ts);
       let sample_info = Self::make_sample_info(&dswm, imd, len - index - 1, mrs_total, mrsic_total);
       // dwsm.sample_has_been_read = true; // no need to mark read, as the dswm is
       // about to be destroyed
@@ -584,6 +585,8 @@ where
 
     for (ts, key) in keys.iter() {
       let dswm = self.datasamples.remove(ts).unwrap();
+      let imd = self.instance_map.get_mut(key).unwrap();
+      imd.instance_samples.remove(ts);
       // dwsm.sample_has_been_read = true; // no need to mark read, as the dswm is
       // about to be destroyed
       Self::record_instance_generation_viewed(
@@ -618,6 +621,72 @@ pub(crate) fn result_ok_as_ref_err_clone<T, E: Clone>(r: &Sample<T, E>) -> Sampl
 
 #[cfg(test)]
 mod tests {
+  use super::*;
+  use crate::{dds::qos::QosPolicyBuilder, test::random_data::RandomData};
+
+  fn add_value(cache: &mut DataSampleCache<RandomData>, key: i64, sn: i64) {
+    cache.add_sample(
+      Sample::Value(RandomData {
+        a: key,
+        b: String::new(),
+      }),
+      GUID::GUID_UNKNOWN,
+      SequenceNumber::new(sn),
+      Timestamp::now(),
+      WriteOptions::default(),
+    );
+  }
+
+  // A sample that was taken leaves nothing behind in its instance.
+  #[test]
+  fn taken_samples_are_removed_from_their_instance() {
+    let qos = QosPolicyBuilder::new()
+      .history(policy::History::KeepAll)
+      .build();
+    let mut cache = DataSampleCache::<RandomData>::new(qos);
+    for sn in 1..=100 {
+      add_value(&mut cache, sn % 2, sn);
+      let keys = cache.select_keys_for_access(ReadCondition::any());
+      if sn <= 50 {
+        assert_eq!(cache.take_by_keys(&keys).len(), 1);
+      } else {
+        assert_eq!(cache.take_bare_by_keys(&keys).len(), 1);
+      }
+    }
+    let left: Vec<usize> = cache
+      .instance_map
+      .values()
+      .map(|imd| imd.instance_samples.len())
+      .collect();
+    assert_eq!(left, [0, 0]);
+  }
+
+  // Taken samples do not count towards the History depth: a sample that was
+  // read but not taken stays while there are at most `depth` samples.
+  #[test]
+  fn taken_samples_do_not_use_up_history_depth() {
+    let qos = QosPolicyBuilder::new()
+      .history(policy::History::KeepLast { depth: 2 })
+      .build();
+    let mut cache = DataSampleCache::<RandomData>::new(qos);
+    add_value(&mut cache, 1, 1);
+    let keys = cache.select_keys_for_access(ReadCondition::any());
+    cache.read_by_keys(&keys);
+
+    add_value(&mut cache, 1, 2);
+    let keys = cache.select_keys_for_access(ReadCondition::not_read());
+    assert_eq!(cache.take_by_keys(&keys).len(), 1);
+
+    add_value(&mut cache, 1, 3);
+    let keys = cache.select_keys_for_access(ReadCondition::any());
+    let sequence_numbers: Vec<_> = cache
+      .read_by_keys(&keys)
+      .iter()
+      .map(|s| i64::from(s.sample_info().sequence_number))
+      .collect();
+    assert_eq!(sequence_numbers, [1, 3]);
+  }
+
   // use super::*;
   // use crate::{
   //   structure::{time::Timestamp},
