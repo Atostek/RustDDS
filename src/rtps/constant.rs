@@ -191,7 +191,7 @@ pub const STANDARD_BUILTIN_WRITERS_INIT_LIST: &[(EntityId, EntityId, u32, QosPol
   (
     EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_WRITER, // SEDP ...
     EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_READER,
-    BuiltinEndpointSet::PUBLICATIONS_ANNOUNCER,
+    BuiltinEndpointSet::SUBSCRIPTIONS_ANNOUNCER,
     Discovery::builtin_publisher_qos(),
   ),
   (
@@ -552,4 +552,36 @@ pub mod builtin_topic_type_names {
   pub const DCPS_PARTICIPANT_MESSAGE_SECURE: &str = "ParticipantMessageData";
   pub const DCPS_PARTICIPANT_STATELESS_MESSAGE: &str = "ParticipantStatelessMessage";
   pub const DCPS_PARTICIPANT_VOLATILE_MESSAGE_SECURE: &str = "ParticipantVolatileMessageSecure";
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  // For every built-in topic, the bit of the writer is the one before the bit of
+  // the reader, and no other endpoint has either of them.
+  #[test]
+  fn builtin_writers_and_readers_have_their_own_endpoint_bits() {
+    #[allow(unused_mut)] // only security feature mutates these
+    let mut writers = STANDARD_BUILTIN_WRITERS_INIT_LIST.to_vec();
+    #[allow(unused_mut)]
+    let mut readers = STANDARD_BUILTIN_READERS_INIT_LIST.to_vec();
+    #[cfg(feature = "security")]
+    {
+      writers.extend_from_slice(AUTHENTICATION_BUILTIN_WRITERS_INIT_LIST);
+      readers.extend_from_slice(AUTHENTICATION_BUILTIN_READERS_INIT_LIST);
+      writers.extend_from_slice(SECURE_BUILTIN_WRITERS_INIT_LIST);
+      readers.extend_from_slice(SECURE_BUILTIN_READERS_INIT_LIST);
+    }
+    assert_eq!(writers.len(), readers.len());
+
+    let mut used = 0;
+    for (writer, reader) in writers.iter().zip(&readers) {
+      assert_eq!((writer.0, writer.1), (reader.0, reader.1));
+      let (writer_bit, reader_bit) = (writer.2, reader.2);
+      assert_eq!(writer_bit << 1, reader_bit, "{:?}", writer.0);
+      assert_eq!(used & (writer_bit | reader_bit), 0, "{:?}", writer.0);
+      used |= writer_bit | reader_bit;
+    }
+  }
 }

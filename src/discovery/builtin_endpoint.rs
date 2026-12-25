@@ -40,8 +40,9 @@ impl BuiltinEndpointSet {
   pub const PARTICIPANT_SECURE_READER: u32 = 1 << 27;
 
   // non-security again
-  pub const TOPICS_ANNOUNCER: u32 = 0x08000000;
-  pub const TOPICS_DETECTOR: u32 = 0x10000000;
+  // RTPS spec v2.5 Section 9.3.2.12
+  pub const TOPICS_ANNOUNCER: u32 = 1 << 28;
+  pub const TOPICS_DETECTOR: u32 = 1 << 29;
 
   pub fn from_u32(val: u32) -> Self {
     Self { value: val }
@@ -62,5 +63,30 @@ impl BuiltinEndpointQos {
 
   pub fn is_best_effort(&self) -> bool {
     self.value == Self::BEST_EFFORT_PARTICIPANT_MESSAGE_DATA_READER
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::BuiltinEndpointSet;
+
+  // Positions in `bitmask BuiltinEndpointSet_t`, RTPS spec v2.5 Section 9.3.2.12
+  #[test]
+  fn standard_endpoint_bits_are_at_the_positions_in_the_specification() {
+    for (bit, position) in [
+      (BuiltinEndpointSet::PARTICIPANT_ANNOUNCER, 0),
+      (BuiltinEndpointSet::PARTICIPANT_DETECTOR, 1),
+      (BuiltinEndpointSet::PUBLICATIONS_ANNOUNCER, 2),
+      (BuiltinEndpointSet::PUBLICATIONS_DETECTOR, 3),
+      (BuiltinEndpointSet::SUBSCRIPTIONS_ANNOUNCER, 4),
+      (BuiltinEndpointSet::SUBSCRIPTIONS_DETECTOR, 5),
+      (BuiltinEndpointSet::PARTICIPANT_MESSAGE_DATA_WRITER, 10),
+      (BuiltinEndpointSet::PARTICIPANT_MESSAGE_DATA_READER, 11),
+      (BuiltinEndpointSet::TOPICS_ANNOUNCER, 28),
+      (BuiltinEndpointSet::TOPICS_DETECTOR, 29),
+    ] {
+      assert_eq!(bit.trailing_zeros(), position);
+      assert_eq!(bit.count_ones(), 1);
+    }
   }
 }
