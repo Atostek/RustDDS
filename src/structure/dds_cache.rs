@@ -452,8 +452,11 @@ impl TopicCache {
     if reliable {
       ChangesInRange::Reliable(self.get_changes_in_range_reliable(last_read_sn))
     } else {
+      // Up to the last change added, not up to the current time. If the system clock
+      // has been set back, new changes still get keys after the earlier ones (see
+      // `add_change_internal`), and these are ahead of the clock.
       ChangesInRange::BestEffort(
-        self.get_changes_in_range_best_effort(latest_instant, Timestamp::now()),
+        self.get_changes_in_range_best_effort(latest_instant, self.last_added_instant),
       )
     }
   }
@@ -871,5 +874,33 @@ mod tests {
         .count(),
       3
     );
+  }
+
+  // The system clock was an hour ahead when the first sample arrived, and was
+  // set back after a BestEffort reader had read it. The reader gets the samples
+  // that arrive after that.
+  #[test]
+  fn best_effort_reader_gets_samples_after_clock_is_set_back() {
+    let sample = |sn| {
+      CacheChange::new(
+        user_writer(),
+        SequenceNumber::new(sn),
+        WriteOptions::default(),
+        DDSData::new(SerializedPayload::default()),
+      )
+    };
+    let mut topic_cache = keep_all_topic_cache();
+    let now = Timestamp::now();
+    let first_instant = now + crate::Duration::from_secs(3600);
+    topic_cache.add_change(&first_instant, sample(1));
+    topic_cache.add_change(&now, sample(2));
+    topic_cache.add_change(&Timestamp::now(), sample(3));
+
+    let last_read_sn = BTreeMap::new();
+    let received: Vec<_> = topic_cache
+      .get_changes_in_range(false, first_instant, &last_read_sn)
+      .map(|(_, cc)| i64::from(cc.sequence_number))
+      .collect();
+    assert_eq!(received, [2, 3]);
   }
 }
