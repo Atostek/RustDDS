@@ -958,14 +958,13 @@ impl Reader {
           let reader_sn_state = match missing_seqnums.first() {
             Some(&first_missing) => {
               // Here we assume missing_seqnums are returned in order.
-              // Limit the set to maximum that can be sent in acknack submessage.
+              // They also fit in one acknack submessage.
 
               SequenceNumberSet::from_base_and_set(
                 first_missing,
                 &missing_seqnums
                   .iter()
                   .copied()
-                  .take_while(|sn| sn < &(first_missing + SequenceNumber::new(256)))
                   .filter(|sn| {
                     if this.is_frag_partially_received(writer_guid, *sn) {
                       partially_received.push(*sn);

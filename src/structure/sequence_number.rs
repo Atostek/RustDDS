@@ -124,7 +124,12 @@ impl Iterator for SequenceNumberRange {
       None
     } else {
       let b = self.begin;
-      self.begin = b + SequenceNumber::new(1);
+      if b < self.end {
+        self.begin = b.plus_1();
+      } else {
+        // This was the last one. There may be no number after it.
+        self.end = b - SequenceNumber::new(1);
+      }
       Some(b)
     }
   }

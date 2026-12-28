@@ -137,6 +137,9 @@ impl RtpsWriterProxy {
   // Note: Heartbeat gives bounds only. Some samples within that range may
   // have been received already, or not really available, i.e. there may be GAPs
   // in the range.
+  //
+  // The range is what the Writer claims, and can be of any length. The result
+  // spans at most 256 numbers, which is what one ACKNACK can request.
   pub fn missing_seqnums(
     &self,
     hb_first_sn: SequenceNumber,
@@ -174,8 +177,14 @@ impl RtpsWriterProxy {
     let mut known_iter = known.iter();
     let mut known_head = known_iter.next();
 
-    // Iterate over all SequenceNumbers (indices) in the advertised range.
+    // Iterate over the SequenceNumbers (indices) in the advertised range.
     for s in relevant_interval {
+      if missing_seqnums
+        .first()
+        .is_some_and(|first| i64::from(s) - i64::from(*first) >= 256)
+      {
+        break; // does not fit in the same ACKNACK
+      }
       match known_head {
         None => missing_seqnums.push(s), // no known changes left => s is missing
         Some(known_sn) => {
@@ -262,7 +271,10 @@ impl RtpsWriterProxy {
     // Else (remove_from > self.ack_base), which means we must insert not_available
     // markers to "changes".
     //
-    if remove_from <= self.ack_base {
+    // A range that is too long for "changes" is handled like the first case. This
+    // gives up on what is missing before it, like enforce_change_map_cap() does.
+    let range_length = i64::from(remove_until_before).saturating_sub(i64::from(remove_from));
+    if remove_from <= self.ack_base || range_length > MAX_TRACKED_CHANGES_PER_WRITER as i64 {
       let mut removed_and_after = self.changes.split_off(&remove_from);
       let mut after = removed_and_after.split_off(&remove_until_before);
       // let removed = removed_and_after;
@@ -281,7 +293,6 @@ impl RtpsWriterProxy {
         self.ack_base, remove_from, remove_until_before, self.remote_writer_guid
       );
     } else {
-      // TODO: This potentially generates a very large BTreeMap
       for na in
         SequenceNumber::range_inclusive(remove_from, remove_until_before - SequenceNumber::new(1))
       {
@@ -433,6 +444,38 @@ mod bounded_map_tests {
       "changes map grew unbounded on contiguous delivery: {} entries",
       wp.tracked_changes_count()
     );
+  }
+
+  // The range in a HEARTBEAT can be of any length, but one ACKNACK requests 256
+  // changes at most.
+  #[test]
+  fn missing_seqnums_are_limited_to_one_acknack() {
+    let mut wp = test_proxy();
+    wp.received_changes_add(SequenceNumber::new(1), Timestamp::INVALID);
+    wp.received_changes_add(SequenceNumber::new(4), Timestamp::INVALID);
+    let missing = wp.missing_seqnums(SequenceNumber::new(1), SequenceNumber::new(1_000_000));
+    let expected: Vec<_> = (2..258)
+      .filter(|sn| *sn != 4)
+      .map(SequenceNumber::new)
+      .collect();
+    assert_eq!(missing, expected);
+
+    let last = SequenceNumber::new(i64::MAX);
+    assert_eq!(wp.missing_seqnums(last, last), [last]);
+  }
+
+  // A GAP longer than the changes map leaves nothing missing in or before it.
+  // A sample received after it is still known.
+  #[test]
+  fn long_gap_is_not_tracked_number_by_number() {
+    let mut wp = test_proxy();
+    let gap_end = 1_000_000;
+    wp.received_changes_add(SequenceNumber::new(3), Timestamp::INVALID);
+    wp.received_changes_add(SequenceNumber::new(gap_end + 1), Timestamp::INVALID);
+    wp.irrelevant_changes_range(SequenceNumber::new(10), SequenceNumber::new(gap_end));
+    assert_eq!(wp.all_ackable_before(), SequenceNumber::new(gap_end));
+    assert_eq!(wp.tracked_changes_count(), 1);
+    assert!(wp.should_ignore_change(SequenceNumber::new(gap_end + 1)));
   }
 
   // Regression: with a permanently missing sample (best-effort loss) ack_base
