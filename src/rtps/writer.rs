@@ -1328,6 +1328,13 @@ impl Writer {
       AckSubmessage::NackFrag(ref nackfrag) => {
         // NackFrag is negative acknowledgement only, i.e. requesting missing fragments.
         let reader_guid = GUID::new(reader_guid_prefix, nackfrag.reader_id);
+        // How many fragments the sample has, or 0 if we do not have the sample.
+        let frag_count = self
+          .send_buffer
+          .get_by_sn(nackfrag.writer_sn)
+          .map_or(0, |cc| {
+            self.num_frags_and_frag_size(cc.data_value.payload_size()).0
+          });
         let Some(reader_proxy) = self.lookup_reader_proxy_mut(reader_guid) else {
           return;
         };
@@ -1340,8 +1347,14 @@ impl Writer {
           return;
         }
         reader_proxy.last_nackfrag_count = Some(nackfrag.count);
-        reader_proxy.mark_frags_requested(nackfrag.writer_sn, &nackfrag.fragment_number_state);
-        self.schedule_repair_frags(reader_guid, self.nackfrag_response_delay);
+        reader_proxy.mark_frags_requested(
+          nackfrag.writer_sn,
+          &nackfrag.fragment_number_state,
+          frag_count,
+        );
+        if reader_proxy.repair_frags_requested() {
+          self.schedule_repair_frags(reader_guid, self.nackfrag_response_delay);
+        }
       }
     }
 
@@ -3097,6 +3110,69 @@ mod tests {
         .reader_events(StdDuration::from_millis(50))
         .iter()
         .all(|event| !matches!(event, TimedEvent::SendRepairFrags { .. })));
+    }
+
+    // The reader requests fragments `requested` of a sample.
+    fn nack_frag(f: &mut Fixture, writer_sn: i64, requested: &[u32], count: i32) {
+      use crate::{
+        messages::submessages::submessages::NackFrag, structure::sequence_number::FragmentNumberSet,
+      };
+
+      let mut fragment_number_state = FragmentNumberSet::new(
+        FragmentNumber::new(requested.first().copied().unwrap_or(1)),
+        256,
+      );
+      for frag in requested {
+        fragment_number_state.test_insert(FragmentNumber::new(*frag));
+      }
+      let nack_frag = NackFrag {
+        reader_id: f.reader_guid.entity_id,
+        writer_id: f.writer.my_guid.entity_id,
+        writer_sn: SequenceNumber::new(writer_sn),
+        fragment_number_state,
+        count,
+      };
+      f.writer
+        .handle_ack_nack(f.reader_guid.prefix, &AckSubmessage::NackFrag(nack_frag));
+    }
+
+    // Fragment numbers start at 1 and end at the fragment count of the sample.
+    // Requests for others, or for a sample the Writer does not have, are ignored.
+    #[test]
+    fn nack_frag_requests_only_fragments_that_exist() {
+      let mut f = Fixture::user(1, 3000, None);
+      let payload_size = f
+        .writer
+        .send_buffer
+        .get_by_sn(SequenceNumber::new(1))
+        .unwrap()
+        .data_value
+        .payload_size();
+      let (last, _) = f.writer.num_frags_and_frag_size(payload_size);
+
+      nack_frag(&mut f, 1, &[100], 1);
+      nack_frag(&mut f, 2, &[1], 2);
+      nack_frag(&mut f, 1, &[0], 3);
+      assert!(!f.reader_proxy().repair_frags_requested());
+
+      nack_frag(&mut f, 1, &[0, 1, last, last + 1], 4);
+      let requested: Vec<_> = f.reader_proxy().frags_requested_iterator().collect();
+      assert_eq!(
+        requested,
+        [1, last].map(|frag| (SequenceNumber::new(1), FragmentNumber::new(frag)))
+      );
+    }
+
+    // Fragments are repaired from the first sample that has a request.
+    #[test]
+    fn nack_frag_for_nothing_does_not_hold_up_later_requests() {
+      let mut f = Fixture::user(2, 3000, None);
+      nack_frag(&mut f, 1, &[], 1);
+      nack_frag(&mut f, 2, &[1], 2);
+      f.writer.handle_timed_event(TimedEvent::SendRepairFrags {
+        to_reader: f.reader_guid,
+      });
+      assert!(!f.reader_proxy().repair_frags_requested());
     }
 
     // A repeated ACKNACK count is a copy and changes nothing; a new count does.
